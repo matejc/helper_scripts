@@ -858,6 +858,7 @@ in
             };
             niri_overview_type_to_launch_enabled = true;
             avatar_path = "${config.variables.homeDir}/.face";
+            date_format = "%A, %d.%m.%Y";
           };
           theme = {
             mode = "dark";
