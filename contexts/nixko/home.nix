@@ -107,8 +107,8 @@ in
         waybar.prefix = "niri";
         exec = "${config.programs.niri.package}/bin/niri";
       };
-      nirimap = false;
-      niri-switcher = true;
+      nirimap = true;
+      niri-switcher = false;
       niri-sidebar = false;
       niri-pip = false;
       vims = {
@@ -126,6 +126,16 @@ in
           wallpaper = variables.wallpaper;
           status = "enable";
         }
+        {
+          criteria = "DP-3";
+          position = "2256,0";
+          output = "DP-3";
+          mode = "2560x1440";
+          scale = 1.0;
+          workspaces = [ ];
+          wallpaper = variables.wallpaper;
+          status = "enable";
+        }
       ];
       nixmy = {
         backup = "git@github.com:matejc/configurations.git";
@@ -133,7 +143,7 @@ in
         nixpkgs = "${variables.nixpkgs}";
       };
       startup = [
-        "${variables.profileDir}/bin/logseq"
+        "${variables.profileDir}/bin/logseq-og"
         "${variables.profileDir}/bin/slack"
         "${variables.profileDir}/bin/browser"
       ];
@@ -153,7 +163,7 @@ in
     home.packages = with pkgs; [
       slack
       teams-for-linux
-      logseq
+      logseq-og
       pulseaudio
       networkmanagerapplet
       git-crypt

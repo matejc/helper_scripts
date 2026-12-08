@@ -274,6 +274,15 @@ let
     level = "info"
   '';
 
+  niriWorkspaceOrderSh = name: id: pkgs.writeShellScript "niri-workspace-order" ''
+    set -o pipefail
+    ${config.programs.niri.package}/bin/niri msg --json event-stream \
+      | ${pkgs.jq}/bin/jq -r --unbuffered \
+          '.WorkspacesChanged.workspaces[]? | select(.name == "${name}" and .idx != ${toString id}) | .name' \
+      | ${pkgs.findutils}/bin/xargs -r -I{} \
+          ${config.programs.niri.package}/bin/niri msg action move-workspace-to-index ${toString id} --reference '{}'
+  '';
+
   xwayland-satellite = pkgs.xwayland-satellite-unstable;
 in
 {
@@ -452,18 +461,23 @@ in
           '') config.variables.outputs}
 
           workspace "first" {
-            open-on-output "${(builtins.head config.variables.outputs).output}"
+            ${lib.concatMapStringsSep "\n" (o: ''
+              open-on-output "${o.output}"
+            '') config.variables.outputs}
           }
           window-rule {
             match app-id="org.keepassxc.KeePassXC"
             match app-id="Logseq"
+            match app-id="logseq-og"
             match app-id="standard-notes"
             match app-id="appimagekit-joplin"
             open-on-workspace "first"
           }
 
           workspace "second" {
-            open-on-output "${(builtins.head config.variables.outputs).output}"
+            ${lib.concatMapStringsSep "\n" (o: ''
+              open-on-output "${o.output}"
+            '') config.variables.outputs}
           }
           window-rule {
             match app-id="chromium-browser"
@@ -477,6 +491,7 @@ in
           window-rule {
               match app-id="org.keepassxc.KeePassXC"
               match app-id="Logseq"
+              match app-id="logseq-og"
               match app-id="slack"
               match app-id="standard-notes"
               match app-id="appimagekit-joplin"
@@ -1049,6 +1064,32 @@ in
           ExecStart = "${pkgs.niri-pip}/bin/niripipd";
           ExecReload = "${pkgs.niri-pip}/bin/niripipd reload";
           RuntimeDirectory = "niri-pip";
+        };
+      };
+      systemd.user.services.ws-first = {
+        Unit = {
+          Description = "WS first User Service";
+          After = [ config.variables.graphical.target ];
+        };
+        Install.WantedBy = [ config.variables.graphical.target ];
+        Service = {
+          ExecStart = "${niriWorkspaceOrderSh "first" 1}";
+          Restart = "always";
+          RestartSec = 2;
+          Type = "simple";
+        };
+      };
+      systemd.user.services.ws-second = {
+        Unit = {
+          Description = "WS second User Service";
+          After = [ config.variables.graphical.target ];
+        };
+        Install.WantedBy = [ config.variables.graphical.target ];
+        Service = {
+          ExecStart = "${niriWorkspaceOrderSh "second" 2}";
+          Restart = "always";
+          RestartSec = 2;
+          Type = "simple";
         };
       };
     }
