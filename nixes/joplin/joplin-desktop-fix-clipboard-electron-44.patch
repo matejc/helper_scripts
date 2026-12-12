@@ -1,0 +1,306 @@
+diff --git a/packages/app-desktop/ElectronAppWrapper.ts b/packages/app-desktop/ElectronAppWrapper.ts
+index 0e1d57d..2286a7d 100644
+--- a/packages/app-desktop/ElectronAppWrapper.ts
++++ b/packages/app-desktop/ElectronAppWrapper.ts
+@@ -17,6 +17,7 @@ import { dialog, ipcMain } from 'electron';
+ import { _ } from '@joplin/lib/locale';
+ import restartInSafeModeFromMain from './utils/restartInSafeModeFromMain';
+ import handleCustomProtocols, { CustomProtocolHandlers } from './utils/customProtocols/handleCustomProtocols';
++import startLegacyClipboardBridge from './utils/legacyClipboardBridge';
+ import { clearTimeout, setTimeout } from 'timers';
+ import { defaultWindowId } from '@joplin/lib/reducer';
+ import { msleep, Second } from '@joplin/utils/time';
+@@ -933,6 +934,12 @@ export default class ElectronAppWrapper {
+ 
+ 		await this.fixLinuxAccessibility_();
+ 
++		try {
++			await startLegacyClipboardBridge();
++		} catch (error) {
++			this.appLogger_.error('Cannot start the legacy clipboard bridge', error);
++		}
++
+ 		// Session must be created before handleCustomProtocols() so both use the same object.
+ 		this.joplinSession_ = this.createJoplinSession_();
+ 		this.customProtocolHandlers_ = handleCustomProtocols(this.joplinSession_);
+diff --git a/packages/app-desktop/index.html b/packages/app-desktop/index.html
+index 1e6461d..53d6d07 100644
+--- a/packages/app-desktop/index.html
++++ b/packages/app-desktop/index.html
+@@ -25,6 +25,7 @@
+ 	<body>
+ 		<div id="react-root"></div>
+ 		<script src="./utils/window/eventHandlerOverrides.js"></script>
++		<script src="./utils/window/legacyClipboard.js"></script>
+ 		<script src="./main-html.bundle.js"></script>
+ 	</body>
+ </html>
+diff --git a/packages/app-desktop/utils/legacyClipboardBridge.ts b/packages/app-desktop/utils/legacyClipboardBridge.ts
+new file mode 100644
+index 0000000..f7248c4
+--- /dev/null
++++ b/packages/app-desktop/utils/legacyClipboardBridge.ts
+@@ -0,0 +1,195 @@
++import { createServer, IncomingMessage, Server, ServerResponse } from 'http';
++import { randomBytes, timingSafeEqual } from 'crypto';
++import { clipboard, ipcMain, nativeImage } from 'electron';
++
++// Electron 44 removed the synchronous clipboard API and stopped exposing the
++// `clipboard` module to renderer processes. Joplin's renderer code (note editor,
++// context menus, plugins) still depends on that API, and much of it cannot be
++// made asynchronous - for example menu items that check the clipboard
++// synchronously to decide whether they are enabled.
++//
++// This module restores the old API on top of the new, promise-based one. The
++// renderer makes a *synchronous* XMLHttpRequest - the only primitive that lets a
++// renderer wait for an asynchronous main-process operation - to a small HTTP
++// server bound to loopback, and this module answers it using Electron's current
++// clipboard API. Access is restricted with a random per-launch token, which is
++// handed to the renderer over synchronous IPC. The renderer side lives in
++// utils/window/legacyClipboard.js.
++
++const infoChannel = 'legacyClipboardInfo';
++
++interface BridgeRequest {
++	token: string;
++	method: string;
++	args: unknown[];
++}
++
++interface ClipboardEntry {
++	types: string[];
++	getType(mimeType: string): Promise<Blob>;
++}
++
++interface ModernClipboard {
++	read(): Promise<ClipboardEntry[]>;
++	write(items: unknown[]): Promise<void>;
++	readText(): Promise<string>;
++	writeText(text: string): Promise<void>;
++	clear(): void;
++}
++
++// Joplin pins Electron 42 in its devDependencies, whose type definitions only
++// describe the old synchronous API, so the current one is described here.
++const modernClipboard = clipboard as unknown as ModernClipboard & { selection?: ModernClipboard };
++// eslint-disable-next-line @typescript-eslint/no-var-requires
++const { ClipboardItem } = require('electron') as { ClipboardItem: new (items: Record<string, unknown>) => unknown };
++
++const isLegacyClipboardAvailable = () => {
++	return typeof (clipboard as unknown as { readImage?: unknown }).readImage === 'function';
++};
++
++// The "selection" buffer only exists on Linux, so fall back to the regular one.
++const targetClipboard = (type: unknown): ModernClipboard => {
++	return type === 'selection' && modernClipboard.selection ? modernClipboard.selection : modernClipboard;
++};
++
++const readBlobText = async (blob: Blob): Promise<string> => await blob.text();
++
++const readTextFromEntries = async (mimeTypes: string[]): Promise<string> => {
++	const entries = await modernClipboard.read();
++	for (const mimeType of mimeTypes) {
++		const entry = entries.find(item => item.types.includes(mimeType));
++		if (entry) return readBlobText(await entry.getType(mimeType));
++	}
++	return '';
++};
++
++const availableFormats = async (): Promise<string[]> => {
++	const entries = await modernClipboard.read();
++	const formats = new Set<string>();
++	for (const entry of entries) {
++		for (const mimeType of entry.types) formats.add(mimeType);
++	}
++	return [...formats];
++};
++
++// Returns the image on the clipboard as base64 encoded PNG, or null if there is none.
++const readImagePng = async (): Promise<string|null> => {
++	const entries = await modernClipboard.read();
++	for (const entry of entries) {
++		const mimeType = entry.types.find(type => type === 'image/png') || entry.types.find(type => type.startsWith('image/'));
++		if (!mimeType) continue;
++
++		const blob = await entry.getType(mimeType);
++		const image = nativeImage.createFromBuffer(Buffer.from(await blob.arrayBuffer()));
++		return image.isEmpty() ? null : image.toPNG().toString('base64');
++	}
++	return null;
++};
++
++// The cast sidesteps the slightly different Blob/BlobPart definitions of the
++// DOM and Node type libraries, which Joplin's build includes side by side.
++const BlobConstructor = Blob as unknown as new (parts: unknown[], options?: { type: string }) => Blob;
++const pngBlob = (png: Buffer): Blob => new BlobConstructor([new Uint8Array(png)], { type: 'image/png' });
++
++const writeEntries = async (payload: Record<string, unknown>): Promise<void> => {
++	await modernClipboard.write([new ClipboardItem(payload)]);
++};
++
++const write = async (data: Record<string, unknown>): Promise<void> => {
++	const payload: Record<string, unknown> = {};
++	if (typeof data.text === 'string') payload['text/plain'] = data.text;
++	if (typeof data.html === 'string') payload['text/html'] = data.html;
++	if (typeof data.rtf === 'string') payload['text/rtf'] = data.rtf;
++	if (typeof data.image === 'string') payload['image/png'] = pngBlob(Buffer.from(data.image, 'base64'));
++	// Like the old write(), a bookmark is only written together with text.
++	if (typeof data.text === 'string' && typeof data.bookmark === 'string') {
++		payload['electron application/bookmark'] = { title: data.bookmark, url: data.text };
++	}
++	await writeEntries(payload);
++};
++
++const argument = (args: unknown[], index: number): unknown => args[index] ?? null;
++
++const call = async (method: string, args: unknown[]): Promise<unknown> => {
++	switch (method) {
++		case 'readText': return targetClipboard(argument(args, 0)).readText();
++		case 'writeText': return targetClipboard(argument(args, 1)).writeText(String(argument(args, 0) ?? ''));
++		case 'readHTML': return readTextFromEntries(['text/html']);
++		case 'writeHTML': return writeEntries({ 'text/html': String(argument(args, 0) ?? '') });
++		case 'readRTF': return readTextFromEntries(['text/rtf']);
++		case 'writeRTF': return writeEntries({ 'text/rtf': String(argument(args, 0) ?? '') });
++		case 'readImage': return readImagePng();
++		case 'writeImage': return writeEntries({ 'image/png': pngBlob(Buffer.from(String(argument(args, 0) ?? ''), 'base64')) });
++		case 'availableFormats': return availableFormats();
++		case 'write': return write((argument(args, 0) ?? {}) as Record<string, unknown>);
++		case 'clear': targetClipboard(argument(args, 0)).clear(); return null;
++	}
++	throw new Error(`Unknown clipboard method: ${method}`);
++};
++
++const readBody = (request: IncomingMessage): Promise<string> => new Promise((resolve, reject) => {
++	let body = '';
++	request.setEncoding('utf8');
++	request.on('data', (chunk: string) => { body += chunk; });
++	request.on('end', () => resolve(body));
++	request.on('error', reject);
++});
++
++const tokensMatch = (expected: string, actual: string): boolean => {
++	const a = Buffer.from(expected);
++	const b = Buffer.from(actual);
++	return a.length === b.length && timingSafeEqual(a, b);
++};
++
++const handleRequest = async (token: string, request: IncomingMessage, response: ServerResponse): Promise<void> => {
++	const send = (statusCode: number, payload: unknown): void => {
++		// Joplin's main window is loaded from file://, which is an opaque ("null") origin.
++		response.writeHead(statusCode, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': 'null' });
++		response.end(JSON.stringify(payload));
++	};
++
++	// Always answer, so that a renderer blocked on a synchronous request never hangs.
++	try {
++		const bridgeRequest = JSON.parse(await readBody(request)) as Partial<BridgeRequest>;
++		if (!bridgeRequest || typeof bridgeRequest !== 'object' || typeof bridgeRequest.token !== 'string' || !tokensMatch(token, bridgeRequest.token)) {
++			send(403, { error: 'Invalid token' });
++			return;
++		}
++		if (typeof bridgeRequest.method !== 'string') {
++			send(400, { error: 'Missing method' });
++			return;
++		}
++		send(200, { value: await call(bridgeRequest.method, bridgeRequest.args ?? []) });
++	} catch (error) {
++		send(500, { error: String(error) });
++	}
++};
++
++const startLegacyClipboardBridge = async (): Promise<Server|null> => {
++	// Nothing to do with an Electron that still has the synchronous API.
++	if (isLegacyClipboardAvailable()) return null;
++
++	const token = randomBytes(32).toString('hex');
++	const server = createServer((request, response) => {
++		void handleRequest(token, request, response);
++	});
++
++	await new Promise<void>((resolve, reject) => {
++		const onError = (error: Error) => reject(error);
++		server.once('error', onError);
++		server.listen(0, '127.0.0.1', () => {
++			server.off('error', onError);
++			resolve();
++		});
++	});
++
++	const address = server.address();
++	const port = typeof address === 'object' && address ? address.port : 0;
++	ipcMain.on(infoChannel, event => {
++		event.returnValue = port ? { port, token } : null;
++	});
++
++	return server;
++};
++
++export default startLegacyClipboardBridge;
+diff --git a/packages/app-desktop/utils/window/legacyClipboard.js b/packages/app-desktop/utils/window/legacyClipboard.js
+new file mode 100644
+index 0000000..0538eb4
+--- /dev/null
++++ b/packages/app-desktop/utils/window/legacyClipboard.js
+@@ -0,0 +1,62 @@
++// Electron 44 removed the `clipboard` module from renderer processes, and the
++// replacement in the main process is asynchronous. Joplin's renderer code (note
++// editor, context menus and plugins) still relies on the old synchronous API,
++// so this script restores it on top of a small bridge in the main process, see
++// utils/legacyClipboardBridge.ts. It must be loaded before the application bundle.
++(() => {
++	// This is a no-op on Electron < 44, which still provides the module, and in
++	// windows without Node integration, which never had access to it.
++	const electron = window.require ? window.require('electron') : null;
++	if (!electron || electron.clipboard) return;
++
++	const { ipcRenderer, nativeImage } = electron;
++	const info = ipcRenderer.sendSync('legacyClipboardInfo');
++	if (!info) return;
++
++	// A synchronous request is the only way for renderer code to wait for the
++	// asynchronous clipboard API of the main process. The text/plain content type
++	// keeps the request "simple", so that no CORS preflight (which cannot be
++	// synchronous) is needed. The token restricts access to this application.
++	const request = (method, args) => {
++		const xhr = new XMLHttpRequest();
++		xhr.open('POST', `http://127.0.0.1:${info.port}/`, false);
++		xhr.setRequestHeader('Content-Type', 'text/plain');
++		xhr.send(JSON.stringify({ token: info.token, method, args }));
++		if (xhr.status !== 200) {
++			throw new Error(`Clipboard bridge request "${method}" failed with HTTP status ${xhr.status}`);
++		}
++		return JSON.parse(xhr.responseText).value;
++	};
++
++	const imageToPng = image => image.toPNG().toString('base64');
++	const imageFromPng = png => nativeImage.createFromBuffer(Buffer.from(png, 'base64'));
++
++	electron.clipboard = {
++		readText: type => request('readText', [type]),
++		writeText: (text, type) => request('writeText', [text, type]),
++
++		readHTML: () => request('readHTML'),
++		writeHTML: html => request('writeHTML', [html]),
++
++		readRTF: () => request('readRTF'),
++		writeRTF: rtf => request('writeRTF', [rtf]),
++
++		readImage: () => {
++			const png = request('readImage');
++			return png ? imageFromPng(png) : nativeImage.createEmpty();
++		},
++		writeImage: image => request('writeImage', [imageToPng(image)]),
++
++		availableFormats: () => request('availableFormats'),
++
++		write: data => request('write', [{
++			text: typeof data.text === 'string' ? data.text : undefined,
++			html: typeof data.html === 'string' ? data.html : undefined,
++			rtf: typeof data.rtf === 'string' ? data.rtf : undefined,
++			bookmark: typeof data.bookmark === 'string' ? data.bookmark : undefined,
++			image: data.image && !data.image.isEmpty() ? imageToPng(data.image) : undefined,
++		}]),
++
++		clear: () => request('clear'),
++	};
++})();

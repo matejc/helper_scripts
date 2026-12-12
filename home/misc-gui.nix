@@ -98,6 +98,8 @@ in
         configure-gtk = configure-gtk;
         recordCmd = recordCmd;
         t3code = pkgs.callPackage ../nixes/t3code.nix { };
+        joplin-desktop = pkgs.callPackage ../nixes/joplin { pkgs = prev; };
+        # joplin-desktop = prev.joplin-desktop.override { electron = prev.electron_43; };
       })
     ];
     home.file = {
