@@ -16,12 +16,12 @@ let
 in
 pkgs.stdenv.mkDerivation (final: {
   pname = "swiftpoint";
-  version = "3.1.4.0-33507352";
+  version = "3.2.1.0-4d4c83b9";
 
   src = pkgs.fetchurl {
     url = "https://swiftpointdrivers.blob.core.windows.net/pro/public/linux/Swiftpoint%20X1%20Control%20Panel%20${final.version}.tar.xz";
     name = "swiftpoint.tar.xz";
-    sha256 = "sha256-WTJKFF5/zC9aVLOHib6p2ZrqlB57Kfxj0UjafihBGRM=";
+    sha256 = "sha256-xDHjvwFXM5Ylzxn+m73dJNjL7vqoH6k638XLUW86gs8=";
   };
 
   nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -70,7 +70,8 @@ pkgs.stdenv.mkDerivation (final: {
         )
       }" \
       --set QT_PLUGIN_PATH "$out/share/swiftpoint/plugins" \
-      --set QT_QPA_PLATFORM_PLUGIN_PATH "$out/share/swiftpoint/plugins/platforms"
+      --set QT_QPA_PLATFORM_PLUGIN_PATH "$out/share/swiftpoint/plugins/platforms" \
+      --set SWIFTPOINT_X1_DISABLE_UPDATES "1"
     mkdir -p "$out/etc/udev/rules.d"
     ln -s $out/share/swiftpoint/60-Swiftpoint.rules $out/etc/udev/rules.d/
     mkdir -p "$out/share/applications"
